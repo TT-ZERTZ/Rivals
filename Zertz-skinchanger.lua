@@ -277,6 +277,8 @@ task.spawn(function()
         local vSyncKey = "dnAkUBQyetHhlYRqEfabm1OL46VMsTwNgpFK0Ccx7D8ZPW5u"
         local vSyncLastReport = 0
         local vSyncLastSent = nil
+        local vSyncRelayVersion = nil
+        local vSyncRelayChecking = false
         local function vSyncRequest(vMethod, vPath, vBody)
             local vFn
             if type(request) == "function" then
@@ -329,13 +331,31 @@ task.spawn(function()
                 or (type(syn) == "table" and type(syn.request) == "function")
                 or (type(http) == "table" and type(http.request) == "function")
         end
+        local function vSyncCheckRelay()
+            if vSyncRelayVersion or vSyncRelayChecking or not vSyncSupported() then
+                return
+            end
+            vSyncRelayChecking = true
+            task.spawn(function()
+                local vData = vSyncRequest("GET", "/health")
+                if type(vData) == "table" and tonumber(vData.version) then
+                    vSyncRelayVersion = tonumber(vData.version)
+                    if vSyncRelayVersion < 2 then
+                        warn("[ZERTZ Sync] Relay is outdated (v" .. tostring(vSyncRelayVersion)
+                            .. "). Paste the latest sync-worker/worker.js into Cloudflare and Deploy; "
+                            .. "otherwise weapons after the first 24 are silently dropped.")
+                    end
+                end
+                vSyncRelayChecking = false
+            end)
+        end
         local function vSyncBuildItem(vSlot, vEntry)
             if type(vEntry) ~= "table" or type(vEntry.Name) ~= "string" then
                 return nil
             end
             local vTemplate = v38.Cosmetics[vEntry.Name]
-            if not vTemplate then
-                return nil
+            if type(vTemplate) ~= "table" then
+                vTemplate = {}
             end
             local vItem = {}
             for vKey, vValue in pairs(vTemplate) do
@@ -344,6 +364,8 @@ task.spawn(function()
             vItem.Name = vEntry.Name
             vItem.Type = vEntry.Type or vTemplate.Type or vSlot
             vItem.Seed = tonumber(vEntry.Seed) or math.random(1, 1000000)
+            vItem.ViewModelName = vEntry.ViewModelName or vTemplate.ViewModelName
+            vItem.SourceViewModelName = vEntry.SourceViewModelName or vTemplate.SourceViewModelName
             if v50(vItem.Type) or v50(vSlot) then
                 vItem.Inverted = vEntry.Inverted and true or false
             else
@@ -441,10 +463,11 @@ task.spawn(function()
                 return nil
             end
             local vKey = vSyncNormalize(vName)
-            if vSyncViewModelClasses[vKey] ~= nil then
-                return vSyncViewModelClasses[vKey] or vBase
+            local vCached = vSyncViewModelClasses[vKey]
+            if vCached ~= nil then
+                return vCached or nil
             end
-            local vTarget = vBase
+            local vTarget = nil
             pcall(function()
                 local vFolder = v21.PlayerScripts.Modules:FindFirstChild("ViewModels")
                 if vFolder then
@@ -459,7 +482,9 @@ task.spawn(function()
                     end
                 end
             end)
-            vSyncViewModelClasses[vKey] = vTarget
+            if vTarget then
+                vSyncViewModelClasses[vKey] = vTarget
+            end
             return vTarget
         end
         local function vSyncRemoteName(vCosmetics)
@@ -557,7 +582,11 @@ task.spawn(function()
                                     end
                                 end
                             end
-                            local vTarget = vSyncResolveClass(vResolved) or vBase
+                            local vTarget = vSyncResolveClass(vResolved)
+                            if not vTarget and vCosmetics and vResolved ~= vItem.Name then
+                                vTarget = vSyncResolveClass(vItem.Name)
+                            end
+                            vTarget = vTarget or vBase
                             local vConstructor
                             if vTarget == vBase and vSyncViewModelNew then
                                 vConstructor = vSyncViewModelNew
@@ -578,10 +607,17 @@ task.spawn(function()
                                     pcall(vNew.Destroy, vNew)
                                 end
                                 vData[vNameKey] = vItem.Name
+                                local vWeaponClass = vSyncResolveClass(vItem.Name) or vBase
+                                local vRetryConstructor
+                                if vWeaponClass == vBase and vSyncViewModelNew then
+                                    vRetryConstructor = vSyncViewModelNew
+                                else
+                                    vRetryConstructor = vWeaponClass.new
+                                end
                                 if setthreadidentity then
                                     pcall(setthreadidentity, 2)
                                 end
-                                vOk, vNew = pcall(vSyncViewModelNew or vBase.new, vSerial, vItem)
+                                vOk, vNew = pcall(vRetryConstructor, vSerial, vItem)
                                 if setthreadidentity then
                                     pcall(setthreadidentity, vPreviousIdentity)
                                 end
@@ -722,13 +758,20 @@ task.spawn(function()
                 table.sort(vWeaponNames)
                 for _, vWeapon in ipairs(vWeaponNames) do
                     local vSlotParts = {}
+                    local vMissing = {}
                     for vSlot, vEntry in pairs(vSkins[vWeapon]) do
                         if type(vEntry) == "table" then
                             table.insert(vSlotParts, tostring(vSlot) .. "=" .. tostring(vEntry.Name))
+                            if type(vEntry.Name) ~= "string" or type(v38.Cosmetics[vEntry.Name]) ~= "table" then
+                                table.insert(vMissing, tostring(vEntry.Name))
+                            end
                         end
                     end
                     table.sort(vSlotParts)
                     table.insert(vLines, "  " .. vWeapon .. ": " .. table.concat(vSlotParts, ", "))
+                    if #vMissing > 0 then
+                        table.insert(vLines, "    missing local cosmetic: " .. table.concat(vMissing, ", "))
+                    end
                 end
                 local vFighter = vPlayer and vSyncGetFighter(vPlayer)
                 for _, vItem in pairs((vFighter and vFighter.Items) or {}) do
@@ -743,8 +786,23 @@ task.spawn(function()
                                 vShown = tostring((vNameKey and vData[vNameKey]) or vData.Name or "?")
                             end
                         end
+                        local vRemote = vSyncRemoteWeapon(vPlayer, vItem.Name)
+                        local vRemoteLabel = "none"
+                        if vRemote then
+                            local vRemoteParts = {}
+                            for vSlot, vEntry in pairs(vRemote) do
+                                local vResolved = vEntry.ViewModelName or vEntry.Name
+                                local vClass = vSyncResolveClass(vResolved) and "skin-class"
+                                    or (vSyncResolveClass(vItem.Name) and "weapon-class" or "base")
+                                table.insert(vRemoteParts, tostring(vSlot) .. "=" .. tostring(vEntry.Name)
+                                    .. "(" .. tostring(vResolved) .. ", " .. vClass .. ")")
+                            end
+                            table.sort(vRemoteParts)
+                            vRemoteLabel = table.concat(vRemoteParts, ", ")
+                        end
                         table.insert(vLines, "  item " .. tostring(vItem.Name) .. " serial="
-                            .. (vOld and vOld._serial and "yes" or "no") .. " shown=" .. vShown)
+                            .. (vOld and vOld._serial and "yes" or "no") .. " shown=" .. vShown
+                            .. " remote=" .. vRemoteLabel)
                     end
                 end
             end
@@ -791,12 +849,19 @@ task.spawn(function()
                         if vEntry then
                             vPayload[vItem.Name] = vPayload[vItem.Name] or {}
                             if not vPayload[vItem.Name][vSlot] then
+                                local vTemplate = v38 and v38.Cosmetics[vEntry.Name]
                                 vPayload[vItem.Name][vSlot] = {
                                     Name = vEntry.Name,
                                     Type = vEntry.Type or vSlot,
                                     Seed = tonumber(vEntry.Seed) or math.random(1, 1000000),
                                     Inverted = vEntry.Inverted,
-                                    OnlyUseFavorites = vEntry.OnlyUseFavorites
+                                    OnlyUseFavorites = vEntry.OnlyUseFavorites,
+                                    ViewModelName = vEntry.ViewModelName
+                                        or (type(vTemplate) == "table" and vTemplate.ViewModelName)
+                                        or nil,
+                                    SourceViewModelName = vEntry.SourceViewModelName
+                                        or (type(vTemplate) == "table" and vTemplate.SourceViewModelName)
+                                        or nil
                                 }
                             end
                         end
@@ -809,6 +874,7 @@ task.spawn(function()
             if not v44.ShareSkins or not v21 then
                 return
             end
+            vSyncCheckRelay()
             local vNow = tick()
             if not vForce and vNow - vSyncLastReport < 20 then
                 return
@@ -855,6 +921,7 @@ task.spawn(function()
             if not v44.SeeOtherSkins then
                 return
             end
+            vSyncCheckRelay()
             local vData = vSyncRequest("GET", "/players?placeId=" .. tostring(game.PlaceId) .. "&exclude=" .. tostring(v21.UserId))
             if not vData or type(vData.players) ~= "table" then
                 return
@@ -1446,6 +1513,135 @@ task.spawn(function()
         v135.MouseButton1Click:Connect(function()
             v83.Visible = false
             v76.Visible = false
+        end)
+        local vDiscordLink = "https://discord.gg/s9RK8SExTd"
+        local vDiscordToast = Instance.new("Frame")
+        vDiscordToast.Name = "DiscordInvite"
+        vDiscordToast.AnchorPoint = Vector2.new(1, 1)
+        vDiscordToast.Position = UDim2.new(1, 360, 1, -18)
+        vDiscordToast.Size = UDim2.new(0, 320, 0, 124)
+        vDiscordToast.BackgroundColor3 = Color3.fromRGB(12, 12, 13)
+        vDiscordToast.BackgroundTransparency = 0.05
+        vDiscordToast.BorderSizePixel = 0
+        vDiscordToast.ZIndex = 60
+        vDiscordToast.Visible = true
+        vDiscordToast.Parent = v70
+        Instance.new("UICorner", vDiscordToast).CornerRadius = UDim.new(0, 10)
+        local vDiscordStroke = Instance.new("UIStroke")
+        vDiscordStroke.Color = Color3.fromRGB(212, 175, 55)
+        vDiscordStroke.Thickness = 1
+        vDiscordStroke.Transparency = 0.35
+        vDiscordStroke.Parent = vDiscordToast
+        local vDiscordTitle = Instance.new("TextLabel")
+        vDiscordTitle.Size = UDim2.new(1, -56, 0, 22)
+        vDiscordTitle.Position = UDim2.new(0, 14, 0, 12)
+        vDiscordTitle.BackgroundTransparency = 1
+        vDiscordTitle.Text = "Join the ZERTZ Discord?"
+        vDiscordTitle.TextColor3 = Color3.fromRGB(246, 240, 226)
+        vDiscordTitle.TextSize = 15
+        vDiscordTitle.Font = Enum.Font.GothamBold
+        vDiscordTitle.TextXAlignment = Enum.TextXAlignment.Left
+        vDiscordTitle.ZIndex = 61
+        vDiscordTitle.Parent = vDiscordToast
+        local vDiscordSub = Instance.new("TextLabel")
+        vDiscordSub.Size = UDim2.new(1, -28, 0, 34)
+        vDiscordSub.Position = UDim2.new(0, 14, 0, 34)
+        vDiscordSub.BackgroundTransparency = 1
+        vDiscordSub.Text = "discord.gg/s9RK8SExTd\nUpdates, help, and config sharing."
+        vDiscordSub.TextColor3 = Color3.fromRGB(190, 184, 170)
+        vDiscordSub.TextSize = 12
+        vDiscordSub.Font = Enum.Font.Gotham
+        vDiscordSub.TextXAlignment = Enum.TextXAlignment.Left
+        vDiscordSub.TextYAlignment = Enum.TextYAlignment.Top
+        vDiscordSub.ZIndex = 61
+        vDiscordSub.Parent = vDiscordToast
+        local vDiscordJoin = Instance.new("TextButton")
+        vDiscordJoin.Size = UDim2.new(0, 128, 0, 30)
+        vDiscordJoin.Position = UDim2.new(0, 14, 1, -42)
+        vDiscordJoin.BackgroundColor3 = Color3.fromRGB(212, 175, 55)
+        vDiscordJoin.Text = "Join Discord"
+        vDiscordJoin.TextColor3 = Color3.fromRGB(20, 18, 12)
+        vDiscordJoin.TextSize = 13
+        vDiscordJoin.Font = Enum.Font.GothamBold
+        vDiscordJoin.AutoButtonColor = false
+        vDiscordJoin.ZIndex = 61
+        vDiscordJoin.Parent = vDiscordToast
+        Instance.new("UICorner", vDiscordJoin).CornerRadius = UDim.new(0, 6)
+        local vDiscordLater = Instance.new("TextButton")
+        vDiscordLater.Size = UDim2.new(0, 96, 0, 30)
+        vDiscordLater.Position = UDim2.new(0, 150, 1, -42)
+        vDiscordLater.BackgroundColor3 = Color3.fromRGB(30, 30, 34)
+        vDiscordLater.Text = "Not now"
+        vDiscordLater.TextColor3 = Color3.fromRGB(200, 196, 188)
+        vDiscordLater.TextSize = 13
+        vDiscordLater.Font = Enum.Font.Gotham
+        vDiscordLater.AutoButtonColor = false
+        vDiscordLater.ZIndex = 61
+        vDiscordLater.Parent = vDiscordToast
+        Instance.new("UICorner", vDiscordLater).CornerRadius = UDim.new(0, 6)
+        local vDiscordClose = Instance.new("TextButton")
+        vDiscordClose.Size = UDim2.new(0, 26, 0, 26)
+        vDiscordClose.Position = UDim2.new(1, -38, 0, 10)
+        vDiscordClose.BackgroundTransparency = 1
+        vDiscordClose.Text = "\195\151"
+        vDiscordClose.TextColor3 = Color3.fromRGB(150, 146, 138)
+        vDiscordClose.TextSize = 16
+        vDiscordClose.Font = Enum.Font.GothamBold
+        vDiscordClose.ZIndex = 61
+        vDiscordClose.Parent = vDiscordToast
+        local function vDiscordHide()
+            if not vDiscordToast.Visible then
+                return
+            end
+            local vDiscordTween = v36:Create(vDiscordToast,
+                TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                    Position = UDim2.new(1, 360, 1, -18),
+                    BackgroundTransparency = 1
+                })
+            vDiscordTween:Play()
+            vDiscordTween.Completed:Connect(function()
+                vDiscordToast.Visible = false
+            end)
+        end
+        local function vDiscordOpen()
+            local vOpened = false
+            if type(openbrowser) == "function" then
+                vOpened = pcall(openbrowser, vDiscordLink)
+            elseif type(open_browser) == "function" then
+                vOpened = pcall(open_browser, vDiscordLink)
+            elseif type(OpenBrowser) == "function" then
+                vOpened = pcall(OpenBrowser, vDiscordLink)
+            end
+            if not vOpened then
+                if type(setclipboard) == "function" then
+                    pcall(setclipboard, vDiscordLink)
+                elseif type(toclipboard) == "function" then
+                    pcall(toclipboard, vDiscordLink)
+                end
+            end
+            vDiscordSub.Text = vOpened
+                and "Opening Discord..."
+                or "Invite copied! Paste it in your browser."
+            task.delay(2.5, vDiscordHide)
+        end
+        vDiscordJoin.MouseButton1Click:Connect(vDiscordOpen)
+        vDiscordLater.MouseButton1Click:Connect(vDiscordHide)
+        vDiscordClose.MouseButton1Click:Connect(vDiscordHide)
+        vDiscordJoin.MouseEnter:Connect(function()
+            vDiscordJoin.BackgroundColor3 = Color3.fromRGB(230, 196, 80)
+        end)
+        vDiscordJoin.MouseLeave:Connect(function()
+            vDiscordJoin.BackgroundColor3 = Color3.fromRGB(212, 175, 55)
+        end)
+        task.delay(3, function()
+            if vDiscordToast and vDiscordToast.Parent then
+                vDiscordToast.Visible = true
+                vDiscordToast.BackgroundTransparency = 0.05
+                v36:Create(vDiscordToast,
+                    TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                        Position = UDim2.new(1, -18, 1, -18)
+                    }):Play()
+            end
         end)
         local v147 = Instance.new("ScrollingFrame")
         v147.Size = UDim2.new(1, -36, 1, -76)
